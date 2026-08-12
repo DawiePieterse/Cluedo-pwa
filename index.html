@@ -603,16 +603,35 @@ function updateSoundToggleIcon() {
 /* =========================================================================
    NETWORKING (PeerJS)
    ========================================================================= */
+// STUN alone fails on networks with symmetric NAT or client isolation (some
+// guest wifi, some mesh routers); this TURN relay is the fallback so peers can
+// still connect when a direct path isn't possible.
+const ICE_CONFIG = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' }
+  ]
+};
 let peer = null;
 let isHost = false;
 let hostConn = null;
 let connections = {};
 let roomCode = null;
+let myName = '';
 
 let state = null;
 let myRenderState = null;
 let myClientId = localStorage.getItem('cluedo-clientId') || ('p_' + Math.random().toString(36).slice(2, 10));
 localStorage.setItem('cluedo-clientId', myClientId);
+
+// --- reconnect / resilience state (client) ---
+let netWatchdogTimer = null;  // one persistent loop: host heartbeat sweep, or client stale/reconnect check
+let reconnecting = false;     // guard: a (re)connection attempt is currently in flight
+let reconnectAttempts = 0;    // consecutive failures, drives the backoff delay
+let nextRetryAt = 0;          // Date.now() timestamp before which the watchdog won't retry
+let lastHostActivityAt = 0;   // last time ANY message (incl. pings) arrived from the host
 
 let selectedSuggestion = { suspect: null, weapon: null };
 let selectedAccusation = { suspect: null, weapon: null, room: null };
@@ -629,7 +648,7 @@ function startHostFlow() {
   roomCode = makeRoomCode();
   isHost = true;
   setHomeStatus('Starting host...');
-  peer = new Peer('cluedolan-' + roomCode, { debug: 1 });
+  peer = new Peer('cluedolan-' + roomCode, { debug: 1, config: ICE_CONFIG });
   const timeout = setTimeout(() => { if (!peer.open) failToConnect('host'); }, 9000);
   peer.on('open', () => {
     clearTimeout(timeout);
@@ -646,6 +665,7 @@ function startHostFlow() {
     };
     localStorage.setItem('cluedo-room', roomCode);
     showLobby();
+    startNetWatchdog();
   });
   peer.on('connection', conn => registerIncomingConnection(conn));
   peer.on('error', err => { clearTimeout(timeout); setHomeStatus(describePeerError(err)); });
@@ -658,21 +678,102 @@ function startJoinFlow() {
   if (!code) { setHomeStatus('Enter a room code.'); return; }
   isHost = false;
   roomCode = code;
+  myName = name;
   setHomeStatus('Connecting...');
-  peer = new Peer({ debug: 1 });
   const timeout = setTimeout(() => { if (!hostConn || !hostConn.open) failToConnect('join'); }, 9000);
-  peer.on('open', () => {
-    hostConn = peer.connect('cluedolan-' + code, { reliable: true });
-    hostConn.on('open', () => {
-      clearTimeout(timeout);
-      hostConn.send({ type: 'join', name, clientId: myClientId });
-      localStorage.setItem('cluedo-room', code);
+  connectToHost(timeout);
+}
+
+// Builds (or rebuilds) the client's connection to the host. Safe to call repeatedly —
+// used both for the initial join and every automatic reconnect. `initialTimeout`, when
+// passed, is the 9s "couldn't connect" timer from startJoinFlow; background reconnects
+// omit it and fail quietly into the backoff loop instead of surfacing a hard error.
+function connectToHost(initialTimeout) {
+  if (reconnecting) return;
+  reconnecting = true;
+  try {
+    if (peer && !peer.destroyed) { try { peer.destroy(); } catch (e) {} }
+    peer = new Peer({ debug: 1, config: ICE_CONFIG });
+    peer.on('open', () => {
+      hostConn = peer.connect('cluedolan-' + roomCode, { reliable: true });
+      hostConn.on('open', () => {
+        if (initialTimeout) clearTimeout(initialTimeout);
+        reconnecting = false;
+        reconnectAttempts = 0;
+        lastHostActivityAt = Date.now();
+        hostConn.send({ type: 'join', name: myName, clientId: myClientId });
+        localStorage.setItem('cluedo-room', roomCode);
+        setStatusLine('Connected.', false);
+        startNetWatchdog();
+      });
+      hostConn.on('data', data => { lastHostActivityAt = Date.now(); handleClientReceive(data); });
+      hostConn.on('close', () => {
+        setStatusLine('Disconnected from host — reconnecting…', true);
+        scheduleReconnect();
+      });
+      hostConn.on('error', () => scheduleReconnect());
     });
-    hostConn.on('data', handleClientReceive);
-    hostConn.on('close', () => setStatusLine('Disconnected from host.', true));
-    hostConn.on('error', e => { clearTimeout(timeout); setHomeStatus(describePeerError(e)); });
+    // Broker (signaling server) hiccup: resume the same peer rather than losing the room code.
+    peer.on('disconnected', () => {
+      try { if (!peer.destroyed) peer.reconnect(); } catch (e) { scheduleReconnect(); }
+    });
+    peer.on('error', err => {
+      reconnecting = false;
+      if (initialTimeout) { clearTimeout(initialTimeout); setHomeStatus(describePeerError(err)); }
+      else scheduleReconnect();
+    });
+  } catch (e) {
+    reconnecting = false;
+    scheduleReconnect();
+  }
+}
+
+// Marks the connection as needing a retry, with increasing backoff (2s → 12s cap) so a
+// dead network isn't hammered. The persistent watchdog performs the actual retry.
+function scheduleReconnect() {
+  reconnecting = false;
+  if (isHost) return;
+  reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+  nextRetryAt = Date.now() + Math.min(2000 * reconnectAttempts, 12000);
+}
+
+// Host heartbeat: ping every connected client every ~6s; if nothing has arrived from
+// them in 20s, the connection is "silently dead" (still technically open per PeerJS,
+// but not actually delivering anything) — close it so registerIncomingConnection's
+// close handler marks them disconnected and the seat can be reclaimed by a rejoin.
+function hostHeartbeatSweep() {
+  const now = Date.now();
+  Object.values(connections).forEach(conn => {
+    if (!conn || !conn.open) return;
+    if (!conn._lastPingAt || now - conn._lastPingAt > 6000) {
+      conn._lastPingAt = now;
+      try { conn.send({ type: 'ping' }); } catch (e) {}
+    }
+    if (conn._lastActivityAt && now - conn._lastActivityAt > 20000) {
+      try { conn.close(); } catch (e) {}
+    }
   });
-  peer.on('error', err => { clearTimeout(timeout); setHomeStatus(describePeerError(err)); });
+}
+
+// One persistent loop drives everything network-health related. Client: background
+// auto-retry with backoff + silently-dead-connection detection. Host: heartbeat pings
+// and dead-client sweeps. Runs on a 4s cadence.
+function startNetWatchdog() {
+  if (netWatchdogTimer) return;
+  netWatchdogTimer = setInterval(() => {
+    if (isHost) {
+      hostHeartbeatSweep();
+    } else if (hostConn) {
+      if (hostConn.open && lastHostActivityAt && Date.now() - lastHostActivityAt > 20000) {
+        try { hostConn.close(); } catch (e) {}
+        scheduleReconnect();
+        nextRetryAt = 0; // no need to wait, we KNOW it's dead
+      }
+      if (!hostConn.open && !reconnecting && Date.now() >= nextRetryAt) {
+        connectToHost();
+      }
+    }
+  }, 4000);
 }
 
 function failToConnect(kind) {
@@ -691,8 +792,14 @@ function describePeerError(err) {
 }
 
 function registerIncomingConnection(conn) {
-  conn.on('data', data => handleHostReceive(conn, data));
+  conn._lastActivityAt = Date.now();
+  conn.on('open', () => { conn._lastActivityAt = Date.now(); });
+  conn.on('data', data => { conn._lastActivityAt = Date.now(); handleHostReceive(conn, data); });
   conn.on('close', () => {
+    const p = state.players.find(pl => pl.clientId === conn._cluedoClientId);
+    if (p) { p.connected = false; broadcastState(); renderLobbyIfShown(); }
+  });
+  conn.on('error', () => {
     const p = state.players.find(pl => pl.clientId === conn._cluedoClientId);
     if (p) { p.connected = false; broadcastState(); renderLobbyIfShown(); }
   });
@@ -723,6 +830,11 @@ function handleHostReceive(conn, msg) {
 }
 
 function handleClientReceive(msg) {
+  if (msg.type === 'ping') {
+    if (hostConn && hostConn.open) { try { hostConn.send({ type: 'pong' }); } catch (e) {} }
+    return;
+  }
+  if (msg.type === 'pong') return; // heartbeat answer; activity timestamp already updated
   if (msg.type === 'error') { setHomeStatus(msg.message); return; }
   if (msg.type === 'joined') { myClientId = msg.clientId; localStorage.setItem('cluedo-clientId', myClientId); return; }
   if (msg.type === 'state') { applyIncomingState(msg.state); return; }
